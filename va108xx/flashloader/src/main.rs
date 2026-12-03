@@ -5,6 +5,8 @@
 
 use defmt_rtt as _; // global logger
 use panic_probe as _;
+// Only pulled in for the defmt-timestamp-uptime-ms feature.
+use embassy_time as _;
 use va108xx_hal::time::Hertz;
 
 const SYSCLK_FREQ: Hertz = Hertz::from_raw(50_000_000);

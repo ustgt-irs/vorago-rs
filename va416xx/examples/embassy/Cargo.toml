@@ -15,7 +15,6 @@ heapless = "0.9"
 defmt-rtt = "1"
 defmt = "1"
 panic-probe = { version = "1", features = ["print-defmt"] }
-static_cell = "2"
 critical-section = "1"
 once_cell = { version = "1", default-features = false, features = ["critical-section"] }
 

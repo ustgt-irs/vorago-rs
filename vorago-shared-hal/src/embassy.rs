@@ -1,7 +1,7 @@
 use core::cell::{Cell, RefCell};
 
 use crate::{
-    enable_nvic_interrupt,
+    enable_nvic_interrupt, pac,
     timer::{
         TimId, TimInstance, assert_tim_reset_for_cycles, enable_tim_clk,
         regs::{EnableControl, MmioRegisters},
@@ -22,6 +22,7 @@ use crate::{PeripheralSelect, enable_peripheral_clock};
 /// Timekeeper configuration which remains fixed after initialization, see [`TimekeeperConfig`].
 static TIMEKEEPER_CONFIG: OnceCell<TimekeeperConfig> = OnceCell::new();
 static TIMEKEEPER_TIM: OnceCell<TimId> = OnceCell::new();
+static TIMEKEEPER_IRQ: OnceCell<pac::Interrupt> = OnceCell::new();
 static ALARM_TIM: OnceCell<TimId> = OnceCell::new();
 
 time_driver_impl!(
@@ -96,6 +97,18 @@ impl TimekeeperConfig {
     fn ticks_at_period(&self, period: u32) -> u64 {
         period as u64 * self.embassy_ticks_per_period as u64
     }
+
+    /// `irq_pending` must be read after `count`. If it is set and the count is in the first
+    /// half, the counter reloaded but the IRQ has not incremented `period` yet.
+    fn now(&self, period: u32, count: u32, irq_pending: bool) -> u64 {
+        let elapsed = self.reset_value - count;
+        let mut ticks =
+            self.ticks_at_period(period) + (elapsed / self.timer_ticks_per_embassy_tick) as u64;
+        if irq_pending && elapsed < self.reset_value / 2 {
+            ticks += self.embassy_ticks_per_period as u64;
+        }
+        ticks
+    }
 }
 
 /// Embassy time driver, implemented on top of two hardware timers.
@@ -132,6 +145,7 @@ impl TimerDriver {
         timekeeper_reg_block.write_reset_value(timekeeper_config.reset_value);
         // Decrementing counter.
         timekeeper_reg_block.write_count_value(timekeeper_config.reset_value);
+        TIMEKEEPER_IRQ.set(timekeeper_irq).ok();
         TIMEKEEPER_CONFIG.set(timekeeper_config).ok();
         let irqsel = unsafe { va108xx::Irqsel::steal() };
         // Switch on. Timekeeping should always be done.
@@ -188,6 +202,7 @@ impl TimerDriver {
         timekeeper_regs.write_reset_value(timekeeper_config.reset_value);
         // Decrementing counter.
         timekeeper_regs.write_count_value(timekeeper_config.reset_value);
+        TIMEKEEPER_IRQ.set(TimekeeperTim::IRQ).ok();
         TIMEKEEPER_CONFIG.set(timekeeper_config).ok();
         // Switch on. Timekeeping should always be done.
         unsafe {
@@ -227,6 +242,10 @@ impl TimerDriver {
     }
 
     /// Should be called inside the IRQ of the timekeeper timer.
+    ///
+    /// The timekeeper IRQ must not be preempted by an interrupt which uses embassy time.
+    /// Between IRQ entry and the period increment, [`Driver::now`] can not detect the pending
+    /// period and would return a timestamp one period in the past.
     ///
     /// # Safety
     ///
@@ -353,25 +372,22 @@ impl TimerDriver {
 
 impl Driver for TimerDriver {
     fn now(&self) -> u64 {
-        let Some(timekeeper_config) = TIMEKEEPER_CONFIG.get() else {
+        let (Some(timekeeper_config), Some(&timekeeper_irq)) =
+            (TIMEKEEPER_CONFIG.get(), TIMEKEEPER_IRQ.get())
+        else {
             return 0;
         };
-        let mut period1: u32;
-        let mut period2: u32;
-        let mut counter_val: u32;
-
         loop {
             // Acquire ensures that we get the latest value of `periods` and
             // no instructions can be reordered before the load.
-            period1 = self.periods.load(Ordering::Acquire);
-
-            counter_val = timekeeper_config.reset_value - Self::timekeeper_tim().read_count_value();
-
-            // Double read to protect against race conditions when the counter is overflowing.
-            period2 = self.periods.load(Ordering::Relaxed);
+            let period1 = self.periods.load(Ordering::Acquire);
+            let count = Self::timekeeper_tim().read_count_value();
+            // The double read only catches an IRQ which ran in between. The pending check
+            // covers a reload whose IRQ is delayed, for example by a critical section.
+            let irq_pending = cortex_m::peripheral::NVIC::is_pending(timekeeper_irq);
+            let period2 = self.periods.load(Ordering::Relaxed);
             if period1 == period2 {
-                return timekeeper_config.ticks_at_period(period1)
-                    + (counter_val / timekeeper_config.timer_ticks_per_embassy_tick) as u64;
+                return timekeeper_config.now(period1, count, irq_pending);
             }
         }
     }
@@ -387,5 +403,50 @@ impl Driver for TimerDriver {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TIMER_CLOCK_HZ: u32 = 50_000_000;
+
+    #[test]
+    fn now_without_pending_irq() {
+        let config = TimekeeperConfig::new(TIMER_CLOCK_HZ);
+        let tpe = config.timer_ticks_per_embassy_tick;
+        assert_eq!(config.now(0, config.reset_value, false), 0);
+        assert_eq!(
+            config.now(3, config.reset_value - 5 * tpe, false),
+            config.ticks_at_period(3) + 5
+        );
+        assert_eq!(config.now(3, 0, false), config.ticks_at_period(4) - 1);
+    }
+
+    #[test]
+    fn now_adds_period_after_reload_with_pending_irq() {
+        let config = TimekeeperConfig::new(TIMER_CLOCK_HZ);
+        let before_reload = config.now(3, 0, false);
+        let after_reload = config.now(3, config.reset_value, true);
+        assert_eq!(after_reload, config.ticks_at_period(4));
+        assert!(after_reload > before_reload);
+        // Same instant once the IRQ incremented the period.
+        assert_eq!(after_reload, config.now(4, config.reset_value, false));
+    }
+
+    #[test]
+    fn now_ignores_pending_irq_before_reload() {
+        let config = TimekeeperConfig::new(TIMER_CLOCK_HZ);
+        assert_eq!(config.now(3, 0, true), config.now(3, 0, false));
+    }
+
+    #[test]
+    fn now_does_not_overflow_at_last_period() {
+        let config = TimekeeperConfig::new(TIMER_CLOCK_HZ);
+        assert_eq!(
+            config.now(u32::MAX, config.reset_value, true),
+            config.ticks_at_period(u32::MAX) + config.embassy_ticks_per_period as u64
+        );
     }
 }
