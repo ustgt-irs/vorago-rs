@@ -1,12 +1,17 @@
 use core::{marker::PhantomData, sync::atomic::Ordering};
 
+use embassy_sync::{blocking_mutex::raw::RawMutex, mutex::Mutex};
+use embedded_hal::spi::{Mode, Operation};
+use embedded_hal_async::delay::DelayNs;
+
 use arbitrary_int::u5;
 use portable_atomic::{AtomicBool, AtomicU8};
 
 use crate::{
     shared::{FifoClear, TriggerLevel, asynch::TransferState},
     spi::{
-        BMSKIPDATA_MASK, BMSTART_BMSTOP_MASK, FIFO_DEPTH,
+        BMSKIPDATA_MASK, BMSTART_BMSTOP_MASK, FIFO_DEPTH, HwChipSelectId,
+        hw_cs::{FrameEnd, NoDelay, SKIP_DATA_STOP},
         regs::{Data, InterruptClear, InterruptControl},
     },
 };
@@ -100,6 +105,7 @@ fn on_interrupt_read(
     let transfer_len = read_slice.len();
     let mut rx_progress = context.state.rx_progress.load(Ordering::Relaxed);
     let mut tx_progress = context.state.tx_progress.load(Ordering::Relaxed);
+    let end_frame = context.end_frame.load(Ordering::Relaxed);
 
     // Read data from RX FIFO first.
     while spi.read_status().rx_not_empty() {
@@ -112,7 +118,7 @@ fn on_interrupt_read(
 
     // The FIFO still needs to be pumped.
     while tx_progress < transfer_len && spi.read_status().tx_not_full() {
-        spi.write_data(data_word(0, tx_progress == transfer_len - 1));
+        spi.write_data(data_word(0, end_frame && tx_progress == transfer_len - 1));
         tx_progress += 1;
     }
 
@@ -135,6 +141,7 @@ fn on_interrupt_write(
     let transfer_len = write_slice.len();
     let mut rx_progress = context.state.rx_progress.load(Ordering::Relaxed);
     let mut tx_progress = context.state.tx_progress.load(Ordering::Relaxed);
+    let end_frame = context.end_frame.load(Ordering::Relaxed);
 
     // Read data from RX FIFO first.
     while spi.read_status().rx_not_empty() {
@@ -148,7 +155,7 @@ fn on_interrupt_write(
     while tx_progress < transfer_len && spi.read_status().tx_not_full() {
         spi.write_data(data_word(
             write_slice[tx_progress] as u32,
-            tx_progress == transfer_len - 1,
+            end_frame && tx_progress == transfer_len - 1,
         ));
         tx_progress += 1;
     }
@@ -174,12 +181,13 @@ fn on_interrupt_transfer(
     let transfer_len = core::cmp::max(read_len, write_slice.len());
     let mut rx_progress = context.state.rx_progress.load(Ordering::Relaxed);
     let mut tx_progress = context.state.tx_progress.load(Ordering::Relaxed);
+    let end_frame = context.end_frame.load(Ordering::Relaxed);
 
     // Send data first to avoid overwriting data that still needs to be sent.
     while tx_progress < transfer_len && spi.read_status().tx_not_full() {
         spi.write_data(data_word(
             write_slice.get(tx_progress).copied().unwrap_or(0) as u32,
-            tx_progress == transfer_len - 1,
+            end_frame && tx_progress == transfer_len - 1,
         ));
         // Always increment this.
         tx_progress += 1;
@@ -214,12 +222,13 @@ fn on_interrupt_transfer_in_place(
     let transfer_len = transfer_slice.len();
     let mut rx_progress = context.state.rx_progress.load(Ordering::Relaxed);
     let mut tx_progress = context.state.tx_progress.load(Ordering::Relaxed);
+    let end_frame = context.end_frame.load(Ordering::Relaxed);
 
     // Send data first to avoid overwriting data that still needs to be sent.
     while tx_progress < transfer_len && spi.read_status().tx_not_full() {
         spi.write_data(data_word(
             transfer_slice[tx_progress] as u32,
-            tx_progress == transfer_len - 1,
+            end_frame && tx_progress == transfer_len - 1,
         ));
         tx_progress += 1;
     }
@@ -369,6 +378,8 @@ struct TransferContext {
     transfer_type: AtomicU8,
     state: TransferState,
     rx_overrun: AtomicBool,
+    /// Whether the last word of the transfer ends the block-mode frame.
+    end_frame: AtomicBool,
 }
 
 impl TransferContext {
@@ -377,6 +388,7 @@ impl TransferContext {
             transfer_type: AtomicU8::new(TransferType::NONE),
             state: TransferState::new(),
             rx_overrun: AtomicBool::new(false),
+            end_frame: AtomicBool::new(true),
         }
     }
 
@@ -530,11 +542,19 @@ impl Spi {
     ///
     /// Returns immediately if the provided buffer is empty.
     pub async fn read(&mut self, words: &mut [u8]) -> Result<(), RxOverrunError> {
+        self.read_in_frame(words, true).await
+    }
+
+    async fn read_in_frame(
+        &mut self,
+        words: &mut [u8],
+        end_frame: bool,
+    ) -> Result<(), RxOverrunError> {
         if words.is_empty() {
             return Ok(());
         }
         let bank = self.bank_id();
-        let _guard = self.start_read(words);
+        let _guard = self.start_read(words, end_frame);
         core::future::poll_fn(|cx| poll_transfer_done(bank, cx)).await
     }
 
@@ -542,11 +562,19 @@ impl Spi {
     ///
     /// Returns immediately if the provided buffer is empty.
     pub async fn write(&mut self, words: &[u8]) -> Result<(), RxOverrunError> {
+        self.write_in_frame(words, true).await
+    }
+
+    async fn write_in_frame(
+        &mut self,
+        words: &[u8],
+        end_frame: bool,
+    ) -> Result<(), RxOverrunError> {
         if words.is_empty() {
             return Ok(());
         }
         let bank = self.bank_id();
-        let _guard = self.start_write(words);
+        let _guard = self.start_write(words, end_frame);
         core::future::poll_fn(|cx| poll_transfer_done(bank, cx)).await
     }
 
@@ -560,11 +588,20 @@ impl Spi {
     ///
     /// Returns immediately if both provided buffers are empty.
     pub async fn transfer(&mut self, read: &mut [u8], write: &[u8]) -> Result<(), RxOverrunError> {
+        self.transfer_in_frame(read, write, true).await
+    }
+
+    async fn transfer_in_frame(
+        &mut self,
+        read: &mut [u8],
+        write: &[u8],
+        end_frame: bool,
+    ) -> Result<(), RxOverrunError> {
         if read.is_empty() && write.is_empty() {
             return Ok(());
         }
         let bank = self.bank_id();
-        let _guard = self.start_transfer(read, write);
+        let _guard = self.start_transfer(read, write, end_frame);
         core::future::poll_fn(|cx| poll_transfer_done(bank, cx)).await
     }
 
@@ -573,22 +610,36 @@ impl Spi {
     ///
     /// Returns immediately if the provided buffer is empty.
     pub async fn transfer_in_place(&mut self, words: &mut [u8]) -> Result<(), RxOverrunError> {
+        self.transfer_in_place_in_frame(words, true).await
+    }
+
+    async fn transfer_in_place_in_frame(
+        &mut self,
+        words: &mut [u8],
+        end_frame: bool,
+    ) -> Result<(), RxOverrunError> {
         if words.is_empty() {
             return Ok(());
         }
         let bank = self.bank_id();
-        let _guard = self.start_transfer_in_place(words);
+        let _guard = self.start_transfer_in_place(words, end_frame);
         core::future::poll_fn(|cx| poll_transfer_done(bank, cx)).await
     }
 
-    fn start_read<'spi, 'buf>(&'spi mut self, words: &'buf mut [u8]) -> TransferGuard<'spi, 'buf> {
-        self.init_transfer();
+    fn start_read<'spi, 'buf>(
+        &'spi mut self,
+        words: &'buf mut [u8],
+        end_frame: bool,
+    ) -> TransferGuard<'spi, 'buf> {
+        self.init_transfer(end_frame);
 
         let len = words.len();
         let write_index = core::cmp::min(super::FIFO_DEPTH, len);
         // Send dummy bytes.
         (0..write_index).for_each(|idx| {
-            self.0.regs.write_data(data_word(0, idx == len - 1));
+            self.0
+                .regs
+                .write_data(data_word(0, end_frame && idx == len - 1));
         });
 
         self.set_triggers(write_index, len);
@@ -609,8 +660,12 @@ impl Spi {
         self.release_tx_pause(len > FIFO_DEPTH)
     }
 
-    fn start_write<'spi, 'buf>(&'spi mut self, words: &'buf [u8]) -> TransferGuard<'spi, 'buf> {
-        let write_index = self.init_transfer_and_prefill(words);
+    fn start_write<'spi, 'buf>(
+        &'spi mut self,
+        words: &'buf [u8],
+        end_frame: bool,
+    ) -> TransferGuard<'spi, 'buf> {
+        let write_index = self.init_transfer_and_prefill(words, end_frame);
         let context = &TRANSFER_CONTEXTS[self.bank_id() as usize];
         // Publish the guarded fields before marking the transfer active, see [TransferContext].
         // Safety: The guard borrows `words` and clears the active transfer on drop.
@@ -631,17 +686,19 @@ impl Spi {
         &'spi mut self,
         read: &'buf mut [u8],
         write: &'buf [u8],
+        end_frame: bool,
     ) -> TransferGuard<'spi, 'buf> {
         let full_write_len = core::cmp::max(read.len(), write.len());
         let fifo_prefill = core::cmp::min(super::FIFO_DEPTH, full_write_len);
 
-        self.init_transfer();
+        self.init_transfer(end_frame);
 
         for write_index in 0..fifo_prefill {
             let value = write.get(write_index).copied().unwrap_or(0);
-            self.0
-                .regs
-                .write_data(data_word(value as u32, write_index == full_write_len - 1));
+            self.0.regs.write_data(data_word(
+                value as u32,
+                end_frame && write_index == full_write_len - 1,
+            ));
         }
 
         self.set_triggers(fifo_prefill, full_write_len);
@@ -667,8 +724,9 @@ impl Spi {
     fn start_transfer_in_place<'spi, 'buf>(
         &'spi mut self,
         words: &'buf mut [u8],
+        end_frame: bool,
     ) -> TransferGuard<'spi, 'buf> {
-        let write_idx = self.init_transfer_and_prefill(words);
+        let write_idx = self.init_transfer_and_prefill(words, end_frame);
         let len = words.len();
         let context = &TRANSFER_CONTEXTS[self.bank_id() as usize];
         // Publish the guarded fields before marking the transfer active, see [TransferContext].
@@ -686,10 +744,10 @@ impl Spi {
         self.release_tx_pause(len > FIFO_DEPTH)
     }
 
-    fn init_transfer(&mut self) {
-        TRANSFER_CONTEXTS[self.bank_id() as usize]
-            .state
-            .clear_done();
+    fn init_transfer(&mut self, end_frame: bool) {
+        let context = &TRANSFER_CONTEXTS[self.bank_id() as usize];
+        context.state.clear_done();
+        context.end_frame.store(end_frame, Ordering::Relaxed);
         self.0
             .regs
             .write_interrupt_control(InterruptControl::DISABLE_ALL);
@@ -698,14 +756,15 @@ impl Spi {
     }
 
     /// Returns amount of bytes written to FIFO.
-    fn init_transfer_and_prefill(&mut self, write: &[u8]) -> usize {
-        self.init_transfer();
+    fn init_transfer_and_prefill(&mut self, write: &[u8], end_frame: bool) -> usize {
+        self.init_transfer(end_frame);
 
         let write_idx = core::cmp::min(super::FIFO_DEPTH, write.len());
         (0..write_idx).for_each(|idx| {
-            self.0
-                .regs
-                .write_data(data_word(write[idx] as u32, idx == write.len() - 1));
+            self.0.regs.write_data(data_word(
+                write[idx] as u32,
+                end_frame && idx == write.len() - 1,
+            ));
         });
 
         self.set_triggers(write_idx, write.len());
@@ -744,6 +803,136 @@ impl Spi {
             .write_interrupt_control(InterruptControl::ENABLE_ALL.with_tx(enable_tx_irq));
         self.0.regs.modify_ctrl1(|v| v.with_mtxpause(false));
         TransferGuard(self, PhantomData)
+    }
+}
+
+impl Spi {
+    /// Runs `operations` as one block-mode frame behind the chip select `cs`.
+    ///
+    /// The chip select stays low between the operations, see [super::hw_cs].
+    pub async fn transaction(
+        &mut self,
+        cs: HwChipSelectId,
+        operations: &mut [Operation<'_, u8>],
+        delay: &mut impl DelayNs,
+    ) -> Result<(), RxOverrunError> {
+        self.0.configure_hw_cs(cs);
+        let end = FrameEnd::of(operations);
+        let mut frame = OpenFrame {
+            spi: self,
+            open: false,
+        };
+        let mut started = false;
+        for (index, operation) in operations.iter_mut().enumerate() {
+            let ends_frame = end == FrameEnd::LastWordOf(index);
+            // While a transfer runs, its own guard ends the frame if it is dropped.
+            frame.open = false;
+            let spi = &mut *frame.spi;
+            let result = match operation {
+                Operation::Read(words) => spi.read_in_frame(words, ends_frame).await,
+                Operation::Write(words) => spi.write_in_frame(words, ends_frame).await,
+                Operation::Transfer(read, write) => {
+                    spi.transfer_in_frame(read, write, ends_frame).await
+                }
+                Operation::TransferInPlace(words) => {
+                    spi.transfer_in_place_in_frame(words, ends_frame).await
+                }
+                Operation::DelayNs(ns) => {
+                    frame.open = started;
+                    delay.delay_ns(*ns).await;
+                    Ok(())
+                }
+            };
+            if let Err(error) = result {
+                frame.end();
+                return Err(error);
+            }
+            if super::hw_cs::operation_len(operation) > 0 {
+                started = true;
+                frame.open = !ends_frame;
+            }
+        }
+        if end == FrameEnd::AfterDelays {
+            frame.end();
+        }
+        Ok(())
+    }
+}
+
+/// Ends the frame of a [Spi::transaction] that is dropped between its operations.
+struct OpenFrame<'spi> {
+    spi: &'spi mut Spi,
+    open: bool,
+}
+
+impl OpenFrame<'_> {
+    fn end(&mut self) {
+        let regs = &mut self.spi.0.regs;
+        regs.write_data(SKIP_DATA_STOP);
+        // The next transfer clears the FIFO, which would discard the word.
+        while !regs.read_status().tx_empty() {}
+        self.open = false;
+    }
+}
+
+impl Drop for OpenFrame<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            self.end();
+        }
+    }
+}
+
+/// A chip behind a hardware chip select on an async [Spi] shared through an embassy [Mutex].
+///
+/// Runs every transaction with [Spi::transaction], so the chip select stays low between its
+/// operations.
+pub struct HwCsDevice<'bus, M: RawMutex, D = NoDelay> {
+    bus: &'bus Mutex<M, Spi>,
+    cs: HwChipSelectId,
+    /// Set before every transaction, for buses shared with chips that need another mode.
+    mode: Option<Mode>,
+    delay: D,
+}
+
+impl<'bus, M: RawMutex> HwCsDevice<'bus, M> {
+    /// `mode` is set before every transaction if given.
+    pub fn new(bus: &'bus Mutex<M, Spi>, cs: HwChipSelectId, mode: Option<Mode>) -> Self {
+        Self::new_with_delay(bus, cs, mode, NoDelay)
+    }
+}
+
+impl<'bus, M: RawMutex, D> HwCsDevice<'bus, M, D> {
+    /// For drivers that put delays into their transactions.
+    pub fn new_with_delay(
+        bus: &'bus Mutex<M, Spi>,
+        cs: HwChipSelectId,
+        mode: Option<Mode>,
+        delay: D,
+    ) -> Self {
+        Self {
+            bus,
+            cs,
+            mode,
+            delay,
+        }
+    }
+}
+
+impl<M: RawMutex, D> embedded_hal_async::spi::ErrorType for HwCsDevice<'_, M, D> {
+    type Error = RxOverrunError;
+}
+
+impl<M: RawMutex, D: DelayNs> embedded_hal_async::spi::SpiDevice for HwCsDevice<'_, M, D> {
+    async fn transaction(
+        &mut self,
+        operations: &mut [Operation<'_, u8>],
+    ) -> Result<(), RxOverrunError> {
+        let mut spi = self.bus.lock().await;
+        if let Some(mode) = self.mode {
+            spi.0.configure_mode(mode);
+        }
+        spi.transaction(self.cs, operations, &mut self.delay).await
     }
 }
 

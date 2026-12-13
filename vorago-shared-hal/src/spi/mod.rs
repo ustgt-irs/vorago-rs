@@ -10,12 +10,14 @@ use va108xx as pac;
 #[cfg(feature = "vor4x")]
 use va416xx as pac;
 
+pub use hw_cs::HwCsDevice;
 pub use regs::{Bank, HwChipSelectId};
 
 pub use embedded_hal::spi::{MODE_0, MODE_1, MODE_2, MODE_3};
 
 /// Async SPI support.
 pub mod asynch;
+pub mod hw_cs;
 /// Register definitions for the SPI peripheral.
 pub mod regs;
 
@@ -1051,6 +1053,10 @@ impl From<Spi<u16>> for Spi<u8> {
 /// to [embedded_hal::digital::OutputPin]. This is useful for creating physical chip select
 /// pins required by the [embedded_hal_bus](https://docs.rs/embedded-hal-bus/latest/embedded_hal_bus/)
 /// API.
+///
+/// Every bus operation ends its own block-mode frame, so the chip select is raised between the
+/// operations of a transaction. Use [HwCsDevice] or [asynch::HwCsDevice] for drivers that put
+/// several operations into one transaction.
 pub struct HwCsPin {
     regs: regs::MmioRegisters<'static>,
     id: HwChipSelectId,

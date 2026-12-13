@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ### Added
 
+- `spi::HwCsDevice` and `spi::asynch::HwCsDevice`: SPI devices behind a hardware chip select
+  which keep the chip select low for a whole transaction. With `HwCsPin` and `embedded-hal-bus`,
+  every operation of a transaction ends its own block-mode frame and raises the chip select.
+- `spi::asynch::Spi::transaction` runs several operations as one block-mode frame.
 - Re-export `MODE_0` to `MODE_3` from `spi`.
 - I2C write,read transcation and write_read are now inherent method
   usable without needing to import the trait
