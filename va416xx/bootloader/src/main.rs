@@ -245,10 +245,7 @@ fn check_app_given_addr(
         core::slice::from_raw_parts(start_addr as *const u8, image_size as usize)
     });
     wdt.feed();
-    if crc_calc == crc_exp {
-        return true;
-    }
-    false
+    crc_calc == crc_exp
 }
 
 fn boot_app(app_sel: AppSel, cp: &cortex_m::Peripherals) -> ! {

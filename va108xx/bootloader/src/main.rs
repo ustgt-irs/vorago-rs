@@ -244,10 +244,7 @@ fn check_app_given_addr(crc_addr: u32, start_addr: u32, image_size_addr: u32) ->
     let crc_calc = CRC_ALGO.checksum(unsafe {
         core::slice::from_raw_parts(start_addr as *const u8, image_size as usize)
     });
-    if crc_calc == crc_exp {
-        return true;
-    }
-    false
+    crc_calc == crc_exp
 }
 
 // The boot works by copying the interrupt vector table (IVT) of the respective app to the
